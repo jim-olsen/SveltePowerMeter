@@ -23,11 +23,12 @@ All components communicate over a shared MQTT broker, so an MQTT broker (e.g. [M
   - [Starlink Monitor](#starlink-monitor)
   - [Chins/Lead-Yo BLE Battery Monitor](#chinslead-yo-ble-battery-monitor)
   - [Victron BLE Energy Monitor](#victron-ble-energy-monitor)
+  - [Victron SmartShunt (VE.Direct Serial)](#victron-smartshunt-vedirect-serial)
 - [Tools](#tools)
 
 ## Prerequisites
 
-- Python 3.9+ (each Python component has its own `requirements.txt`).
+- Python 3.9+ (most Python components have their own `requirements.txt`; see each component's setup notes for the rest).
 - Node.js/npm (to build the Svelte UI).
 - An MQTT broker (e.g. Mosquitto) reachable from the main server and every sensor.
 - Each component defines `MQTT_SERVER_ADDR` at the top of its main script. **Update this value to the IP/hostname of your MQTT broker before running any component.**
@@ -39,9 +40,9 @@ Location: [`src/python/server.py`](src/python/server.py)
 This is the core of the project. It is a [Quart](https://quart.palletsprojects.com/) (async Flask-like) application that:
 
 - Serves the built Svelte application (see [Web UI](#web-ui-srcsvelte)) as static files.
-- Exposes REST endpoints such as `/currentData`, `/graphData`, `/batteryData`, `/graphBatteryData`, `/weatherData`, `/graphWxData`, `/blueirisAlert`, `/adsbData`, `/lightningData`, `/birdData`, `/birdHistory`, `/birdDetails/<id>`, `/birdPicture/<id>`, `/statsData`, `/starlinkStatus`, `/starlinkHistory`, `/starlinkObstructionImage`, `/shellyDevices`, `/relayStatus`, `/turnRelayOn`, `/turnRelayOff`, `/powerCycleRelay`.
+- Exposes REST endpoints such as `/currentData`, `/graphData`, `/batteryData`, `/graphBatteryData`, `/batteryPercentDailyMinMax`, `/solarWhDaily`, `/batteryWhDaily`, `/weatherData`, `/weatherDailyMinMax`, `/graphWxData`, `/blueIrisAlert`, `/adsbData`, `/lightningData`, `/birdData`, `/birdHistory` (GET; also accepts DELETE with a `scientificName` parameter to remove a bird), `/birdDetails` and `/birdPicture` (both keyed by a `scientificName` query parameter), `/statsData`, `/starlink/status`, `/starlink/history`, `/starlink/obstruction_image`, `/shelly`, `/shelly/relay/status`, `/shelly/relay/on`, `/shelly/relay/off`, `/shelly/relay/cycle`.
 - Emits real-time updates to the UI over Socket.IO.
-- Connects to the MQTT broker and subscribes to topics published by the sensors (`weather/loop`, `blueiris`, `birdnet`, `adsb`, `battery_status`, `lightning_data`, `solar_charger_data`, `dc_meter_data`, `battery_monitor_data`, `starlink`, `lights`), persisting the data via `sql_manager` into a local SQLite database.
+- Connects to the MQTT broker and subscribes to topics published by the sensors (`weather/loop`, `blueiris`, `birdnet`, `adsb`, `battery_status`, `lightning_data`, `solar_charger_data`, `dc_meter_data`, `battery_monitor_data`, `battery_load`, `starlink`, `lights`), persisting the data via `sql_manager` into a local SQLite database.
 - Periodically recalculates running statistics (daily/weekly power totals, etc.) in a background thread.
 - Listens on port **8050** by default.
 
@@ -66,7 +67,7 @@ The server will automatically create any required SQLite tables on first run.
 
 Location: [`src/svelte`](src/svelte)
 
-A [Svelte](https://svelte.dev/) single-page application providing the dashboards for all subsystems (power/battery, weather, lightning, birds, Starlink, Shelly relays, ADS-B, etc.). Components are organized by subsystem under `src/components/` (e.g. `powermeter`, `weather`, `lightning`, `starlink`, `shelly`, `bird`, `navigation`). Application state is centralized in `src/stores.svelte.js`, which talks to the main server's REST API and Socket.IO events.
+A [Svelte](https://svelte.dev/) single-page application providing the dashboards for all subsystems (power/battery, weather, lightning, birds, Starlink, Shelly relays, ADS-B, etc.). Components are organized by subsystem under `src/components/` (e.g. `powermeter`, `battery`, `weather`, `lightning`, `starlink`, `shelly`, `bird`, `blueiris`, `adsb`, `navigation`, plus shared chart components under `d3/`). Application state is centralized in `src/stores.svelte.js` (Svelte stores plus the Socket.IO client), which talks to the main server's REST API and real-time events; UI state such as the active view lives in `src/states.svelte.js`.
 
 ### Setup & Usage
 
@@ -108,9 +109,11 @@ A small Flask HTTP server that receives data pushed by an Ecowitt (or Weather Un
 **Setup:**
 ```bash
 cd sensors/ecowitt/src/python
-pip install flask paho-mqtt
+pip install -r requirements.txt
 python server.py
 ```
+A `dockerfile` is also provided in the same folder if you prefer to run the bridge in a container.
+
 Configure your Ecowitt console/gateway's "Customized" upload settings to point at `http://<this-host>:8090/data/report`.
 
 ### Lightning Detector
@@ -152,7 +155,7 @@ Polls a Starlink dish (via the `Starlink.py` gRPC client) for status, history, a
 **Setup:**
 ```bash
 cd sensors/starlink/src/python
-pip install grpcio grpcio-tools grpcio-reflection protobuf yagrc paho-mqtt
+pip install grpcio grpcio-tools grpcio-reflection protobuf yagrc pillow numpy paho-mqtt
 python server.py
 ```
 Must run on a machine that has network access to the Starlink dish (normally `192.168.100.1`).
@@ -178,7 +181,7 @@ Run on a Raspberry Pi (or other Linux host) with Bluetooth within range of the b
 
 Location: [`sensors/victron_ble/src/python/energy_monitor_ble_only.py`](sensors/victron_ble/src/python/energy_monitor_ble_only.py)
 
-Passively scans for BLE advertisements from Victron devices (solar chargers / SmartShunts), decrypts the manufacturer data using each device's per-installation encryption key, and publishes the decoded readings to MQTT (`solar_charger_data` / `dc_meter_data`, consumed by the main server).
+Passively scans for BLE advertisements from Victron devices (solar chargers / SmartShunts), decrypts the manufacturer data using each device's per-installation encryption key, and publishes the decoded readings to MQTT (`solar_charger_data`, `dc_meter_data`, or `battery_monitor_data`, depending on the device's readout type; all are consumed by the main server).
 
 - Edit `VICTRON_ADDRESSES` and `VICTRON_BLE_KEYS` at the top of the script with your own device MAC addresses and encryption keys (obtainable once from the VictronConnect app).
 
@@ -189,6 +192,22 @@ pip install -r requirements.txt
 python energy_monitor_ble_only.py
 ```
 Run on a Raspberry Pi (or other Linux host) with Bluetooth within range of the Victron devices.
+
+### Victron SmartShunt (VE.Direct Serial)
+
+Location: [`sensors/ve_network_smart_shunt/src/python/ve_network_smartshunt.py`](sensors/ve_network_smart_shunt/src/python/ve_network_smartshunt.py)
+
+Reads a Victron SmartShunt battery monitor over its VE.Direct serial connection (using `pyserial`) and publishes the decoded readings to the MQTT topic `battery_load`. Each published packet carries the real-time values (battery voltage, current, power, state of charge, time-to-go) plus the shunt's history values (deepest/last/average discharge, number of charge cycles, total charged/discharged energy, etc.), converted to human-readable units.
+
+- The main server stores these readings in a `battery_load_data` table and serves the daily aggregates through the `/batteryPercentDailyMinMax`, `/solarWhDaily`, and `/batteryWhDaily` endpoints.
+- The serial port defaults to `/dev/ttyUSB0` at 19200 baud; adjust `serial_port` in the script's `main()` if your cabling differs (e.g. `/dev/ttyAMA0` for the Raspberry Pi's UART).
+
+**Setup:**
+```bash
+cd sensors/ve_network_smart_shunt/src/python
+pip install pyserial paho-mqtt
+python ve_network_smartshunt.py
+```
 
 ## Tools
 
